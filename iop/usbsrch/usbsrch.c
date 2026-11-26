@@ -20,11 +20,19 @@ static SifRpcDataQueue_t g_qd;
 static SifRpcServerData_t g_sd;
 static u8 g_rpcbuf[256] __attribute__((aligned(64)));
 
+/* Reentrada (Start+Select -> online de novo): o jogo manda cmd 4 (reset) + cmd 0 (iniciar busca) e le o status com cmd 2.
+ *   status == 1  = "apareceu um modem NOVO". Se o jogo ja tem um modem registrado da 1a vez (gp-22600 != 0) ele conclui que
+                    trocaram o modem e mostra "desligue o console e escolha de novo" (modem_module_initialize_04 -> estado 14 -> codigo 3).
+ *   status != 1  = "e o mesmo modem de antes" (estado 12 -> codigo 4) e a conexao segue normalmente.
+ * Entao: depois do primeiro cmd 4 (que so existe na reentrada) o status passa a ser 0. */
+static volatile int g_reentrada = 0;
+
 static void *dispatch(int cmd, void *data, int size)
 {
     u32 *p = (u32 *)data;
     switch (cmd) {
-    case 2: p[0] = 1; break;
+    case 4: g_reentrada = 1; break;
+    case 2: p[0] = g_reentrada ? 0 : 1; break;
     case 3: p[0] = MODEM_VID; p[1] = MODEM_PID; break;
     case 5: p[0] = 1; p[1] = MODEM_VID; p[2] = MODEM_PID; break;
     case 6: p[0] = 0; break;
