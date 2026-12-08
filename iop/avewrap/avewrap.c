@@ -466,12 +466,19 @@ static int com_write(const u8 *d, int len)
     int i;
     if (len <= 0) return 0;
     if (g_carrier) {                                  /* modo dados */
-        int fd = sock_of(g_com_h), sent = 0;
+        int fd = sock_of(g_com_h), sent = 0, waited = 0, total_wait = 0;
+        /* O socket e nao-bloqueante: lwip_send devolve <=0 (EWOULDBLOCK) quando o buffer de envio esta
+         * momentaneamente cheio, p.ex. na rajada inicial de pacotes da luta com RTT alto. Isso NAO e erro:
+         * esperamos o buffer esvaziar (ate ~2 s) em vez de devolver -1 e o jogo derrubar o modem. */
         while (fd >= 0 && sent < len) {
             int n = lwip_send(fd, (void *)(d + sent), len - sent, 0);
-            if (n <= 0) break;
-            sent += n;
+            if (n > 0) { sent += n; waited = 0; continue; }
+            if (waited >= 2000) break;
+            DelayThread(1000);                        /* 1 ms */
+            waited++; total_wait++;
+            if (g_link_h <= 0) break;                 /* link derrubado enquanto esperavamos */
         }
+        if (total_wait > 0 && sent == len) LOG("modem: envio atrasado (%d ms)\n", total_wait);
         if (sent < len) { LOG("modem: falha ao enviar (%d/%d)\n", sent, len); return -1; }
         g_com_tx += sent;
         if (g_com_dbg < 40) { g_com_dbg++; hexlog("modem TX", d, len); }
