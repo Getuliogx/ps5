@@ -378,13 +378,17 @@ static void link_send(const char *s)
     if (fd >= 0) lwip_send(fd, (void *)s, (int)strlen(s), 0);
 }
 
+#define TXQ_SZ 4096
+static u8 g_txq[TXQ_SZ];
+static int g_txq_len = 0;
+
 static void com_hangup(void)
 {
     if (g_link_h > 0) {
         LOG("modem: desligando (tx=%d rx=%d)\n", (int)g_com_tx, (int)g_com_rx);
         do_tcp_close(g_link_h);
     }
-    g_link_h = 0; g_link_mode = 0; g_com_h = 0; g_carrier = 0; g_ctl_len = 0;
+    g_link_h = 0; g_link_mode = 0; g_com_h = 0; g_carrier = 0; g_ctl_len = 0; g_txq_len = 0;
 }
 
 static int link_open(void)
@@ -428,7 +432,7 @@ static void link_poll(void)
         else if (!strcmp(g_ctl, "BUSY")) resp_put("\r\nBUSY\r\n");
         else if (!strcmp(g_ctl, "NOCARRIER")) resp_put("\r\nNO CARRIER\r\n");
         else if (!strcmp(g_ctl, "CONNECT")) {
-            g_carrier = 1; g_link_mode = 2; g_com_h = g_link_h; g_com_tx = 0; g_com_rx = 0; g_com_dbg = 0;
+            g_carrier = 1; g_link_mode = 2; g_com_h = g_link_h; g_com_tx = 0; g_com_rx = 0; g_com_dbg = 0; g_txq_len = 0;
             LOG("modem: CONNECT (handle tcp %d)\n", g_link_h);
             resp_put("\r\nCONNECT 56000\r\n");
             return;                                   /* o que vier depois do CONNECT\n ja e dado */
@@ -461,26 +465,35 @@ static void at_line(const char *l)
     }
 }
 
+/* envia o que esta na fila sem bloquear; o que o lwIP nao aceitar fica para a proxima vez */
+static void txq_flush(void)
+{
+    int fd, n;
+    if (g_txq_len <= 0) return;
+    fd = sock_of(g_com_h);
+    if (fd < 0) { g_txq_len = 0; return; }
+    while (g_txq_len > 0) {
+        n = lwip_send(fd, (void *)g_txq, g_txq_len, 0);
+        if (n <= 0) return;                            /* EWOULDBLOCK: tenta de novo na proxima chamada */
+        if (n < g_txq_len) memmove(g_txq, g_txq + n, g_txq_len - n);
+        g_txq_len -= n;
+    }
+}
+
 static int com_write(const u8 *d, int len)
 {
     int i;
     if (len <= 0) return 0;
     if (g_carrier) {                                  /* modo dados */
-        int fd = sock_of(g_com_h), sent = 0, waited = 0, total_wait = 0;
-        /* O socket e nao-bloqueante: lwip_send devolve <=0 (EWOULDBLOCK) quando o buffer de envio esta
-         * momentaneamente cheio, p.ex. na rajada inicial de pacotes da luta com RTT alto. Isso NAO e erro:
-         * esperamos o buffer esvaziar (ate ~2 s) em vez de devolver -1 e o jogo derrubar o modem. */
-        while (fd >= 0 && sent < len) {
-            int n = lwip_send(fd, (void *)(d + sent), len - sent, 0);
-            if (n > 0) { sent += n; waited = 0; continue; }
-            if (waited >= 2000) break;
-            DelayThread(1000);                        /* 1 ms */
-            waited++; total_wait++;
-            if (g_link_h <= 0) break;                 /* link derrubado enquanto esperavamos */
-        }
-        if (total_wait > 0 && sent == len) LOG("modem: envio atrasado (%d ms)\n", total_wait);
-        if (sent < len) { LOG("modem: falha ao enviar (%d/%d)\n", sent, len); return -1; }
-        g_com_tx += sent;
+        /* Fila de saida: com RTT alto o lwIP enche o limite de segmentos pendentes (pacotes de 20 bytes,
+         * NODELAY) e lwip_send devolve <=0. Esperar travava o jogo (camera lenta); falhar derrubava o modem.
+         * Agora o dado entra numa fila e e enviado sem bloquear; o que sobrar vai junto (1 segmento) na
+         * proxima chamada, o que tambem reduz o numero de segmentos. */
+        if (g_txq_len + len > TXQ_SZ) { LOG("modem: fila de envio cheia (%d+%d)\n", g_txq_len, len); return -1; }
+        memcpy(g_txq + g_txq_len, d, len);
+        g_txq_len += len;
+        txq_flush();
+        g_com_tx += len;
         if (g_com_dbg < 40) { g_com_dbg++; hexlog("modem TX", d, len); }
         return len;
     }
@@ -499,6 +512,7 @@ static int com_carrier(void)
 {
     if (g_link_mode == 1) link_poll();
     if (!g_carrier) return 0;
+    txq_flush();
     rx_fill(g_com_h);
     if (g_rxclosed[g_com_h] && g_rxlen[g_com_h] == 0) {
         LOG("modem: o outro lado fechou o link -> NO CARRIER\n");
@@ -510,7 +524,9 @@ static int com_carrier(void)
 
 static int com_read(u8 *d, int max)
 {
-    int n = resp_get(d, max);
+    int n;
+    txq_flush();
+    n = resp_get(d, max);
     if (n == 0 && g_link_mode == 1) { link_poll(); n = resp_get(d, max); }
     if (n == 0 && g_carrier) {
         n = rx_take(g_com_h, d, max);
